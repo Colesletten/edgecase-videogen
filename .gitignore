@@ -1,0 +1,7 @@
+.DS_Store
+node_modules/
+*.mp4
+*.webm
+.claude/settings.local.json
+test-audio/
+prompts/

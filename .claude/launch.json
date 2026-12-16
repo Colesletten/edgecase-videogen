@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "edge-case",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": ["-m", "http.server", "8173", "--bind", "127.0.0.1"],
+      "port": 8173,
+      "url": "http://localhost:8173"
+    }
+  ]
+}
