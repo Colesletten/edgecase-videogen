@@ -5,18 +5,12 @@ import { GRID } from './config.js';
 
 const VERT = `
 attribute vec2 a_pos;
-attribute vec2 a_phase;
 uniform vec2 u_res;
 uniform vec2 u_center;
 uniform float u_half;
 uniform float u_size;
-uniform float u_time;
-uniform float u_breath;
 void main() {
-  // Idle breathing: a slow swell of the whole square plus a tiny drift per dot.
-  vec2 p = a_pos * (1.0 + u_breath * 2.0 * sin(u_time * 0.9))
-         + u_breath * vec2(sin(u_time * 0.83 + a_phase.x), cos(u_time * 0.61 + a_phase.y));
-  vec2 px = u_center + vec2(p.x, -p.y) * u_half;
+  vec2 px = u_center + vec2(a_pos.x, -a_pos.y) * u_half;
   vec2 clip = px / u_res * 2.0 - 1.0;
   gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
   gl_PointSize = u_size;
@@ -25,10 +19,12 @@ void main() {
 const FRAG = `
 precision highp float;
 uniform float u_size;
+uniform float u_alpha;
 void main() {
+  // Dots of 1–2 px are solid pixels (crisp grid); bigger dots get round, smooth edges.
   float d = length(gl_PointCoord - 0.5) * u_size;
-  float a = clamp(u_size * 0.5 - d + 0.5, 0.0, 1.0);
-  gl_FragColor = vec4(1.0, 1.0, 1.0, a);
+  float a = u_size <= 2.0 ? 1.0 : clamp(u_size * 0.5 - d + 0.5, 0.0, 1.0);
+  gl_FragColor = vec4(1.0, 1.0, 1.0, a * u_alpha);
 }`;
 
 // Full-screen triangle used to fade the previous frame when trails are on.
@@ -56,16 +52,20 @@ function program(gl, vs, fs) {
   return p;
 }
 
-// Where the square sits in a frame of w × h pixels.
-export function squareLayout(w, h, settings) {
-  const unit = Math.min(w, h) / 1080;
-  return {
-    unit,
-    cx: w / 2,
-    cy: h / 2,
-    half: ((GRID - 1) * settings.spacing * unit) / 2,
-    size: Math.max(1, settings.particleSize * unit),
-  };
+// Where the square sits in a frame of w × h. Spacing and dot size snap to whole
+// device pixels and every dot lands exactly on a pixel, so the resting grid is
+// perfectly even. `scale` = device pixels per unit of w/h (devicePixelRatio when
+// w/h are CSS pixels); results come back in the same units as w/h.
+export function squareLayout(w, h, settings, scale = 1) {
+  const W = w * scale, H = h * scale;
+  const unit = Math.min(W, H) / 1080;
+  const step = Math.max(1, Math.round(settings.spacing * unit));
+  const size = Math.max(1, Math.round(settings.particleSize * unit));
+  const half = ((GRID - 1) * step) / 2;
+  const off = size % 2 === 1 ? 0.5 : 0; // odd sizes center on a pixel, even sizes on a pixel edge
+  const cx = Math.floor(W / 2 - half) + off + half;
+  const cy = Math.floor(H / 2 - half) + off + half;
+  return { unit, step, size, cx: cx / scale, cy: cy / scale, half: half / scale };
 }
 
 export class FieldRenderer {
@@ -94,27 +94,15 @@ export class FieldRenderer {
     this.prog = program(gl, VERT, FRAG);
     this.loc = {
       pos: gl.getAttribLocation(this.prog, 'a_pos'),
-      phase: gl.getAttribLocation(this.prog, 'a_phase'),
       res: gl.getUniformLocation(this.prog, 'u_res'),
       center: gl.getUniformLocation(this.prog, 'u_center'),
       half: gl.getUniformLocation(this.prog, 'u_half'),
       size: gl.getUniformLocation(this.prog, 'u_size'),
-      time: gl.getUniformLocation(this.prog, 'u_time'),
-      breath: gl.getUniformLocation(this.prog, 'u_breath'),
+      alpha: gl.getUniformLocation(this.prog, 'u_alpha'),
     };
     this.posBuf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, this.posBuf);
     gl.bufferData(gl.ARRAY_BUFFER, this.count * 8, gl.DYNAMIC_DRAW);
-
-    // Fixed per-particle phases for the idle breathing drift.
-    const phase = new Float32Array(this.count * 2);
-    for (let i = 0; i < phase.length; i++) {
-      const x = Math.sin(i * 12.9898 + 78.233) * 43758.5453;
-      phase[i] = (x - Math.floor(x)) * Math.PI * 2;
-    }
-    this.phaseBuf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.phaseBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, phase, gl.STATIC_DRAW);
 
     this.fadeProg = program(gl, FADE_VERT, FADE_FRAG);
     this.fadeLoc = {
@@ -141,7 +129,8 @@ export class FieldRenderer {
   clear() { this.needsClear = true; }
 
   // positions: Float32Array of x,y pairs in square space.
-  draw(positions, settings, { time = 0, breath = 0, trails = false } = {}) {
+  // alpha < 1 dims the dots (the home screen's slow brightness "breathing").
+  draw(positions, settings, { alpha = 1, trails = false } = {}) {
     if (this.lost) return;
     const gl = this.gl;
     const w = this.canvas.width;
@@ -177,19 +166,14 @@ export class FieldRenderer {
     gl.uniform2f(this.loc.center, L.cx, L.cy);
     gl.uniform1f(this.loc.half, L.half);
     gl.uniform1f(this.loc.size, L.size);
-    gl.uniform1f(this.loc.time, time);
-    gl.uniform1f(this.loc.breath, breath);
+    gl.uniform1f(this.loc.alpha, alpha);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, this.posBuf);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, positions);
     gl.enableVertexAttribArray(this.loc.pos);
     gl.vertexAttribPointer(this.loc.pos, 2, gl.FLOAT, false, 0, 0);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.phaseBuf);
-    gl.enableVertexAttribArray(this.loc.phase);
-    gl.vertexAttribPointer(this.loc.phase, 2, gl.FLOAT, false, 0, 0);
     gl.drawArrays(gl.POINTS, 0, this.count);
     gl.disableVertexAttribArray(this.loc.pos);
-    gl.disableVertexAttribArray(this.loc.phase);
   }
 
   dispose() {

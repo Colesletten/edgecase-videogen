@@ -2,7 +2,7 @@
 // Modes: idle (no audio yet) → live (mic on, field reacts) → recording →
 // rendering (export sheet) → share (share sheet) → back to live.
 
-import { DEFAULT_SETTINGS, SETTING_CONTROLS, PHYSICS, EXPORT, STORAGE_KEYS } from './config.js';
+import { DEFAULT_SETTINGS, SETTING_CONTROLS, PHYSICS, EXPORT, STORAGE_KEYS, GRID } from './config.js';
 import { Field } from './field.js';
 import { FieldRenderer, squareLayout } from './renderer.js';
 import { VoiceAnalyzer } from './analyzer.js';
@@ -39,10 +39,10 @@ try {
   document.body.innerHTML = '<p style="padding:40px;font-family:ui-monospace,monospace;color:#fff">This browser can’t run WebGL.</p>';
   throw e;
 }
-let view = { w: innerWidth, h: innerHeight };
+let view = { w: innerWidth, h: innerHeight, dpr: 1 };
 function resize() {
   const dpr = Math.min(window.devicePixelRatio || 1, 3);
-  view = { w: innerWidth, h: innerHeight };
+  view = { w: innerWidth, h: innerHeight, dpr };
   renderer.resize(Math.round(view.w * dpr), Math.round(view.h * dpr));
   layoutSafeZone();
 }
@@ -55,19 +55,20 @@ let lastSamplesAt = 0;
 let rangesAtRecordStart = null;
 const mic = new MicInput((samples) => {
   lastSamplesAt = performance.now();
-  if (analyzer) analyzer.push(samples, onOnset, null);
+  if (analyzer) analyzer.push(samples, onVoiceEvent, null);
   if (mode === 'recording' && mic.recorded / mic.sampleRate >= EXPORT.maxTakeSec) stopRecording();
 });
 mic.onEnded = () => { toast('Mic stopped · tap to restart'); setMode('live'); };
 
-function onOnset(ev) {
+// Each push from the voice: 'onset' (a syllable accent) or 'flow' (the continuous stream).
+function onVoiceEvent(ev) {
   if (mode === 'rendering' || mode === 'share') return;
-  firePulse(ev.x, ev.y, ev.vol);
+  firePulse(ev.x, ev.y, ev.vol, ev.kind);
 }
-function firePulse(x01, y01, vol) {
+function firePulse(x01, y01, vol, kind = 'onset') {
   const k = PHYSICS.pulseInset;
-  field.pulse((x01 * 2 - 1) * k, (y01 * 2 - 1) * k, vol, settings);
-  if (settings.debug) { const a = $('#aim'); a.classList.remove('flash'); void a.offsetWidth; a.classList.add('flash'); }
+  field.pulse((x01 * 2 - 1) * k, (y01 * 2 - 1) * k, vol, settings, kind);
+  if (settings.debug && kind === 'onset') { const a = $('#aim'); a.classList.remove('flash'); void a.offsetWidth; a.classList.add('flash'); }
 }
 
 async function startAudio() {
@@ -122,6 +123,9 @@ let recordStartedAt = 0;
 async function startRecording() {
   if (!(await startAudio())) return;
   rangesAtRecordStart = analyzer.snapshotRanges();
+  // Every take starts from a clean square, so the preview matches the video.
+  field.reset();
+  renderer.clear();
   mic.startRecording();
   recordStartedAt = performance.now();
   setMode('recording');
@@ -365,13 +369,26 @@ function buildControls() {
     });
     sync();
     wrap._sync = sync;
+    wrap._needsReturn = !!c.needsReturn;
     controls.appendChild(wrap);
   }
 }
 buildControls();
 
 function setSwitch(el, on) { el.setAttribute('aria-checked', on ? 'true' : 'false'); }
-const tTrails = $('#t-trails'), tDebug = $('#t-debug');
+const tTrails = $('#t-trails'), tDebug = $('#t-debug'), tReturn = $('#t-return');
+function syncReturn() {
+  const on = settings.returnToSquare !== false;
+  setSwitch(tReturn, on);
+  $('#return-sub').textContent = on ? 'On · settles after you stop' : 'Off · every take leaves its own shape';
+  controls.querySelectorAll('.ctrl').forEach((w) => w.classList.toggle('off', !on && w._needsReturn));
+}
+tReturn.addEventListener('click', () => {
+  settings.returnToSquare = settings.returnToSquare === false;
+  syncReturn();
+  saveSettings();
+});
+syncReturn();
 tTrails.addEventListener('click', () => { settings.trails = !settings.trails; setSwitch(tTrails, settings.trails); renderer.clear(); saveSettings(); });
 tDebug.addEventListener('click', () => toggleDebug());
 function toggleDebug(force) {
@@ -393,12 +410,13 @@ function calibText() {
 $('#calib-text').textContent = calibText();
 
 $('#btn-settings').addEventListener('click', () => { if (mode === 'live' || mode === 'idle') openSheet('settings'); });
-$('#btn-reset-square').addEventListener('click', () => { field.reset(); renderer.clear(); });
+$('#btn-reset-square').addEventListener('click', () => field.recall());
 $('#btn-defaults').addEventListener('click', () => {
   const keepDebug = settings.debug;
   Object.assign(settings, DEFAULT_SETTINGS, { debug: keepDebug });
   controls.querySelectorAll('.ctrl').forEach((w) => w._sync());
   setSwitch(tTrails, settings.trails);
+  syncReturn();
   if (analyzer) analyzer.gateDb = settings.noiseGate;
   renderer.clear();
   layoutSafeZone();
@@ -453,7 +471,7 @@ $('#btn-calib-cancel').addEventListener('click', () => finishCalibration(false))
 
 // ── Touch: first tap starts audio; later taps fire a test pulse ─────────────
 function screenToSquare(px, py) {
-  const L = squareLayout(view.w, view.h, settings);
+  const L = squareLayout(view.w, view.h, settings, view.dpr);
   return { x: (px - L.cx) / L.half, y: -(py - L.cy) / L.half };
 }
 canvas.addEventListener('pointerdown', async (e) => {
@@ -476,7 +494,7 @@ addEventListener('keydown', (e) => {
     else if ((mode === 'live' || mode === 'idle') && !openName) startRecording();
   } else if (k === 'escape') dismiss();
   else if (k === 'h') document.body.classList.toggle('ui-hidden');
-  else if (k === 'r') { field.reset(); renderer.clear(); }
+  else if (k === 'r') field.recall();
   else if (k === 'c') calibrate();
   else if (k === 'd') toggleDebug();
 });
@@ -502,8 +520,9 @@ function hint(msg, ms) {
 function layoutSafeZone() {
   // Outline of the 9:16 export frame around the square, with the areas that
   // Instagram Reels / Shorts cover (top 15%, bottom 20%).
-  const L = squareLayout(view.w, view.h, settings);
-  const frameW = (L.half * 2 * 1080) / ((100 - 1) * settings.spacing);
+  const L = squareLayout(view.w, view.h, settings, view.dpr);
+  const exportStep = Math.max(1, Math.round(settings.spacing)); // spacing in the 1080-wide video
+  const frameW = (L.half * 2 * 1080) / ((GRID - 1) * exportStep);
   const frameH = (frameW * 16) / 9;
   const f = document.querySelector('.safe-frame');
   f.style.left = L.cx - frameW / 2 + 'px';
@@ -516,6 +535,7 @@ function layoutSafeZone() {
 let last = performance.now();
 let acc = 0;
 let breath = 1;
+const BREATH_SEC = 4.5; // one slow in-and-out
 function frame(now) {
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
@@ -526,10 +546,12 @@ function frame(now) {
   while (acc >= step && n < 6) { field.step(step, speaking, settings); acc -= step; n++; }
   if (n === 6) acc = 0;
 
-  // Breathe only when idle at rest (never while recording, so the preview matches the video).
+  // Breathe (a slow brightness pulse; the grid itself never moves) only when idle
+  // at rest — never while recording, so the preview matches the video.
   const wantBreath = (mode === 'idle' || mode === 'live' || mode === 'share') && field.settled ? 1 : 0;
   breath += (wantBreath - breath) * Math.min(1, dt * 1.5);
-  renderer.draw(field.pos, settings, { time: now / 1000, breath: breath * PHYSICS.breath, trails: settings.trails });
+  const wave = 0.5 - 0.5 * Math.cos((now / 1000) * ((Math.PI * 2) / BREATH_SEC));
+  renderer.draw(field.pos, settings, { alpha: 1 - breath * PHYSICS.breath * wave, trails: settings.trails });
 
   if (mode === 'recording') $('#timer-text').textContent = fmtTime(mic.recorded / mic.sampleRate);
   if (settings.debug) updateDebug();
@@ -549,7 +571,7 @@ function updateDebug() {
   const r = analyzer.ranges();
   $('#d-prange').textContent = `${Math.round(r.pitch[0])}–${Math.round(r.pitch[1])} Hz`;
   $('#d-rrange').textContent = `${r.pace[0].toFixed(1)}–${r.pace[1].toFixed(1)}`;
-  const L = squareLayout(view.w, view.h, settings);
+  const L = squareLayout(view.w, view.h, settings, view.dpr);
   const k = PHYSICS.pulseInset;
   aim.style.left = L.cx + (s.x * 2 - 1) * k * L.half + 'px';
   aim.style.top = L.cy - (s.y * 2 - 1) * k * L.half + 'px';

@@ -2,7 +2,7 @@
 
 App for generating videos for my AI + Design thought leadership project, Edge Case.
 
-Talk, and a 100 × 100 square of white dots scatters with your voice: **pace** moves the pulse left/right, **pitch** moves it up/down, **volume** sets how hard it blows out. Stop talking and it slides back into a perfect square. Tap Stop and you get two finished videos from the same take:
+Talk, and a 200 × 200 square of white dots streams apart with your voice: **pace** moves the action left/right, **pitch** moves it up/down, **volume** sets how hard it pushes and how many dots go (whisper and most stay put). Stop talking and it slides back into a perfect square — or switch **Return to square** off in Tune and every take leaves its own shape. Tap Stop and you get two finished videos from the same take:
 
 - `edge-case-vertical-9x16.mp4`, 1080 × 1920 (Reels, Shorts, LinkedIn mobile)
 - `edge-case-horizontal-16x9.mp4`, 1920 × 1080 (Substack, YouTube, LinkedIn desktop)
@@ -37,7 +37,7 @@ The repo is served by GitHub Pages straight from `main` (no build step). Every p
 
 ## Export settings
 
-H.264 High, yuv420p, constant 30 fps, ~14 Mbps · AAC-LC 48 kHz stereo (320 kbps where the device allows) · −14 LUFS with a −1.5 dBFS limiter · metadata at the front of the file (fast start). Each video runs on a few seconds after your last word so it ends on the settled square.
+H.264 High, yuv420p, constant 30 fps, ~16 Mbps · AAC-LC 48 kHz stereo (320 kbps where the device allows) · −14 LUFS with a −1.5 dBFS limiter · metadata at the front of the file (fast start). Each video runs on a few seconds after your last word so it ends on the settled square (or, with Return off, holds the finished shape).
 
 The square is about 55% of the frame's short side. In the 9:16 video it sits between 34% and 66% of the height, clear of the top 15% and bottom 20% that Instagram and Shorts cover.
 

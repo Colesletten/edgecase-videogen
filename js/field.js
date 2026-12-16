@@ -1,11 +1,11 @@
-// The particle field: 100 × 100 dots on damped springs.
+// The particle field: a square grid of dots on damped springs.
 // Coordinates are relative to the square: it spans −1…1 on both axes, +y is up.
-// Everything here is deterministic: same pulses in the same order → same motion.
+// Everything here is deterministic: same pushes in the same order → same motion.
 
 import { GRID, PHYSICS } from './config.js';
 
 // Small, fast integer hash (lowbias32). Used as a seeded random source that
-// depends only on (seed, pulse number, particle number), never on timing.
+// depends only on (seed, push number, particle number), never on timing.
 function hash32(x) {
   x |= 0;
   x ^= x >>> 16; x = Math.imul(x, 0x7feb352d);
@@ -16,6 +16,9 @@ function hash32(x) {
 function rand01(seed, a, b) {
   return hash32(hash32(seed ^ Math.imul(a + 1, 0x9e3779b1)) ^ Math.imul(b + 1, 0x85ebca77)) / 4294967296;
 }
+// Salts so each random choice draws from its own stream.
+const S_ANGLE = 1_000_000, S_STRENGTH = 2_000_000, S_EDGE = 3_000_000, S_SHARE = 4_000_000, S_CENTER = 5_000_000;
+const S_PULSE = 9_000_000; // per-push values (shape, swirl, wander)
 
 const smooth = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
 const lerp = (a, b, t) => a + (b - a) * t;
@@ -35,6 +38,10 @@ export class Field {
       }
     }
     this.seed = PHYSICS.seed;
+    // Each particle's fixed "weight": light ones move at a whisper, heavy ones
+    // only for loud words. This is what leaves particles behind when you're quiet.
+    this.weight = new Float32Array(this.count);
+    for (let i = 0; i < this.count; i++) this.weight[i] = rand01(this.seed, 0x5eed, i);
     this.reset();
   }
 
@@ -44,76 +51,132 @@ export class Field {
     this.vel.fill(0);
     this.pulseCount = 0;
     this.quiet = Infinity; // seconds since the voice went quiet
-    this.settled = true;
+    this.settled = true;   // exactly in the square
+    this.still = false;    // stopped moving (Return off)
+    this.forceReturn = false;
   }
 
-  // Fire a pulse at (cx, cy) in square space, with volume 0…1.
-  pulse(cx, cy, vol, settings) {
+  // Glide back into the square (used by Reset when Return is off).
+  recall() {
+    if (this.settled) return;
+    this.forceReturn = true;
+    this.recallT = 0;
+    this.still = false;
+  }
+
+  // Push particles away from (cx, cy) in square space. vol is 0…1.
+  // kind 'onset' = a syllable accent; 'flow' = one of the continuous small pushes.
+  pulse(cx, cy, vol, settings, kind = 'onset') {
     const P = PHYSICS;
     const v = Math.max(0, Math.min(1, vol));
     const id = this.pulseCount++;
-    const R = lerp(P.radiusMin, P.radiusMax, v) * settings.pulseRadius;
-    const travel = lerp(P.travelMin, P.travelMax, Math.pow(v, P.travelCurve)) * settings.scatter;
+    const seed = this.seed;
+    const flow = kind === 'flow';
+    const strength = flow ? settings.flow : P.accent;
+    if (strength <= 0) return;
+
+    const R = (flow ? lerp(P.flowRadiusMin, P.flowRadiusMax, v) : lerp(P.radiusMin, P.radiusMax, v)) * settings.pulseRadius;
+    const curve = Math.pow(v, P.travelCurve);
+    const travel = (flow ? lerp(P.flowTravelMin, P.flowTravelMax, curve) : lerp(P.travelMin, P.travelMax, curve)) * strength * settings.scatter;
+    // Share of the particles in the area that actually move: quiet talking leaves most behind.
+    const share = flow
+      ? lerp(P.flowShareMin, P.flowShareMax, Math.pow(v, P.shareCurve))
+      : lerp(P.shareMin, P.shareMax, Math.pow(v, P.shareCurve));
+
+    // Per-push character: a wobbly outline (not a circle), a sideways twist, a little wander.
+    const r = (k) => rand01(seed, id, S_PULSE + k);
+    const a2 = P.shapeWarp * r(0) * 0.6, p2 = r(1) * 6.2832;
+    const a3 = P.shapeWarp * r(2) * 0.45, p3 = r(3) * 6.2832;
+    const a5 = P.shapeWarp * r(4) * 0.3, p5 = r(5) * 6.2832;
+    const twist = (r(6) * 2 - 1) * P.swirl;
+    if (flow) {
+      cx += (r(7) * 2 - 1) * P.flowWander;
+      cy += (r(8) * 2 - 1) * P.flowWander;
+    }
+    const Rbound = R * (1 + a2 + a3 + a5) * (1 + P.edgeJitter);
+    const Rbound2 = Rbound * Rbound;
+
     // Under drag d, a particle launched at speed s coasts about s / d before stopping.
     const speed = travel * P.drag;
-    const Rmax = R * (1 + P.edgeJitter);
-    const Rmax2 = Rmax * Rmax;
-    const { pos, vel, count, seed } = this;
+    const { pos, vel, count, weight } = this;
+    const wFixed = P.weightFixed, wFree = 1 - P.weightFixed;
     for (let i = 0; i < count; i++) {
       const k = i * 2;
       const dx = pos[k] - cx;
       const dy = pos[k + 1] - cy;
       const d2 = dx * dx + dy * dy;
-      if (d2 >= Rmax2) continue;
-      // Each particle sees a slightly different radius → ragged, organic edges.
-      const Ri = R * (1 + (rand01(seed, id, i + 555555) * 2 - 1) * P.edgeJitter);
+      if (d2 >= Rbound2) continue;
+      const ang = d2 > 1e-12 ? Math.atan2(dy, dx) : rand01(seed, id, i + S_CENTER) * 6.2832;
+      const Ri = R
+        * (1 + a2 * Math.sin(2 * ang + p2) + a3 * Math.sin(3 * ang + p3) + a5 * Math.sin(5 * ang + p5))
+        * (1 + (rand01(seed, id, i + S_EDGE) * 2 - 1) * P.edgeJitter);
       const R2 = Ri * Ri;
       if (d2 >= R2) continue;
       const q = 1 - d2 / R2;
-      const falloff = q * q; // smooth: strongest at the center, zero at the rim
-      let angle = d2 > 1e-10 ? Math.atan2(dy, dx) : rand01(seed, id, i + 777777) * Math.PI * 2;
-      angle += (rand01(seed, id, i) * 2 - 1) * P.angleJitter;
-      const s = speed * falloff * (1 + (rand01(seed, id, i + 333333) * 2 - 1) * P.strengthJitter);
+      // Only particles light enough for this loudness move (fewer toward the edge).
+      if (weight[i] * wFixed + rand01(seed, id, i + S_SHARE) * wFree > share * (0.45 + 0.55 * q)) continue;
+      const angle = ang + twist + (rand01(seed, id, i + S_ANGLE) * 2 - 1) * P.angleJitter;
+      const s = speed * q * q * (1 + (rand01(seed, id, i + S_STRENGTH) * 2 - 1) * P.strengthJitter);
       vel[k] += Math.cos(angle) * s;
       vel[k + 1] += Math.sin(angle) * s;
     }
     this.settled = false;
+    this.still = false;
   }
 
-  // Advance the simulation by dt seconds. `speaking` = voice heard within the last moment.
+  // Advance the simulation by dt seconds. `speaking` = voice heard right now.
   step(dt, speaking, settings) {
     const P = PHYSICS;
     if (speaking) this.quiet = 0;
     else this.quiet += dt;
-    if (this.settled) return;
+    if (this.settled || this.still) return;
 
-    const kTalk = settings.springSpeaking * P.springMax;
     const omega = P.settleSharpness / Math.max(0.3, settings.settleTime);
     const kSettle = omega * omega;
-    let k = kTalk;
+    let k = 0;
     let c = P.drag;
-    const resolving = this.quiet > P.silenceHold;
-    if (resolving) {
-      const r = smooth((this.quiet - P.silenceHold) / P.settleRamp);
-      k = lerp(kTalk, kSettle, r);
-      c = lerp(P.drag, 2 * Math.sqrt(k), r); // critically damped: no wobble, no overshoot
+    let canSnap = false;
+    if (this.forceReturn) {
+      this.recallT += dt;
+      const r = smooth(this.recallT / P.settleRamp);
+      k = kSettle * r;
+      c = lerp(P.drag, 2 * Math.sqrt(kSettle), r);
+      canSnap = this.recallT > P.settleRamp;
+    } else if (settings.returnToSquare !== false) {
+      const kTalk = settings.springSpeaking * P.springMax;
+      k = kTalk;
+      if (this.quiet > P.silenceHold) {
+        const r = smooth((this.quiet - P.silenceHold) / P.settleRamp);
+        k = lerp(kTalk, kSettle, r);
+        c = lerp(P.drag, 2 * Math.sqrt(k), r); // critically damped: no wobble, no overshoot
+        canSnap = this.quiet > P.silenceHold + P.settleRamp;
+      }
     }
+
     const damp = Math.exp(-c * dt);
     const { pos, vel, home, count } = this;
     let maxErr = 0;
+    let maxV = 0;
     for (let i = 0; i < count * 2; i++) {
-      const err = home[i] - pos[i];
-      let v = (vel[i] + k * err * dt) * damp;
+      const v = (vel[i] + k * (home[i] - pos[i]) * dt) * damp;
       vel[i] = v;
       const p = pos[i] + v * dt;
       pos[i] = p;
-      const e = Math.abs(home[i] - p) + Math.abs(v) * 0.25;
-      if (e > maxErr) maxErr = e;
+      const av = v < 0 ? -v : v;
+      if (av > maxV) maxV = av;
+      if (canSnap) {
+        const e = Math.abs(home[i] - p);
+        if (e > maxErr) maxErr = e;
+      }
     }
-    if (resolving && this.quiet > P.silenceHold + P.settleRamp && maxErr < P.snapEpsilon) {
+    if (canSnap && maxErr + maxV * 0.25 < P.snapEpsilon) {
       pos.set(home);
       vel.fill(0);
       this.settled = true;
+      this.forceReturn = false;
+    } else if (!this.forceReturn && settings.returnToSquare === false && maxV < P.stillEpsilon) {
+      vel.fill(0);
+      this.still = true; // Return off and nothing moving: skip work until the next push
     }
   }
 }

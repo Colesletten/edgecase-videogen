@@ -80,9 +80,26 @@ icon('icon-512.png', 512);
 icon('icon-maskable-512.png', 512, 0.46);
 icon('favicon-32.png', 32, 0.7, 5);
 
-// Splash screens: exactly what the app shows on launch (100 × 100, defaults).
+// Splash screens: exactly what the app shows on launch (200 × 200 grid at the
+// default 1 px dots / 4 px spacing), snapped to whole pixels the same way the
+// app does (see squareLayout in js/renderer.js).
+const GRID = 200, SIZE = 1, SPACING = 4;
+function pixelGrid(w, h) {
+  const img = new Uint8Array(w * h);
+  const unit = Math.min(w, h) / 1080;
+  const step = Math.max(1, Math.round(SPACING * unit));
+  const size = Math.max(1, Math.round(SIZE * unit));
+  const half = ((GRID - 1) * step) / 2;
+  const off = size % 2 === 1 ? 0.5 : 0;
+  const x0 = Math.floor(w / 2 - half) + off, y0 = Math.floor(h / 2 - half) + off;
+  for (let j = 0; j < GRID; j++) for (let i = 0; i < GRID; i++) {
+    const px = Math.round(x0 + i * step - size / 2), py = Math.round(y0 + j * step - size / 2);
+    for (let y = py; y < py + size; y++) for (let x = px; x < px + size; x++) img[y * w + x] = 255;
+  }
+  return img;
+}
 const splash = [[1320, 2868], [1290, 2796], [1284, 2778], [1260, 2736], [1206, 2622], [1179, 2556], [1170, 2532], [1125, 2436], [1080, 2340]];
 for (const [w, h] of splash) {
-  const unit = Math.min(w, h) / 1080;
-  write(`splash-${w}x${h}.png`, w, h, { n: 100, spacing: 6 * unit, dot: 2.5 * unit });
+  writeFileSync(new URL(`splash-${w}x${h}.png`, OUT), png(w, h, pixelGrid(w, h)));
+  console.log('wrote', `splash-${w}x${h}.png`);
 }

@@ -179,6 +179,7 @@ export class VoiceAnalyzer {
     this.lastVoicedHop = -1e9;
     this.pitchSt = hzToSemis(Math.sqrt(A.defaultPitch[0] * A.defaultPitch[1]));
     this.paceEst = (A.defaultPace[0] + A.defaultPace[1]) / 2; // last good pace reading
+    this.flowEvery = Math.max(1, Math.round(1 / (A.flowHz * this.hopSec)));
 
     this.decayPerHop = Math.exp(-this.hopSec / A.rangeMemorySec);
     this.makeRanges(calibration);
@@ -197,12 +198,14 @@ export class VoiceAnalyzer {
     this.pitchRange = new Range(0, 40, 160, [hzToSemis(p[0]), hzToSemis(p[1])], priorHops, A.minPitchSpanSemis);
     this.paceRange = new Range(0, 14, 140, r, priorHops, A.minPaceSpan);
     this.loudRange = new Range(-100, 0, 200, A.defaultLoud, A.loudPriorOnsets, A.minLoudSpanDb);
+    this.levelRange = new Range(-100, 0, 200, A.defaultLevel, A.levelPriorSec / this.hopSec, A.minLoudSpanDb);
   }
   snapshotRanges() {
-    return { pitch: this.pitchRange.snapshot(), pace: this.paceRange.snapshot(), loud: this.loudRange.snapshot() };
+    return { pitch: this.pitchRange.snapshot(), pace: this.paceRange.snapshot(), loud: this.loudRange.snapshot(), level: this.levelRange.snapshot() };
   }
   restoreRanges(s) {
     this.pitchRange.restore(s.pitch); this.paceRange.restore(s.pace); this.loudRange.restore(s.loud);
+    if (s.level) this.levelRange.restore(s.level);
   }
   setCalibration(cal) { this.makeRanges(cal); }
 
@@ -224,9 +227,10 @@ export class VoiceAnalyzer {
     };
   }
 
-  // Feed mono samples at the input sample rate. Calls onOnset(event) for each
-  // syllable onset and onHop(hopState) for each 10 ms analysis step.
-  push(samples, onOnset, onHop) {
+  // Feed mono samples at the input sample rate. Calls onEvent(event) for each
+  // push — kind 'onset' (a syllable) or 'flow' (the continuous stream while
+  // you talk) — and onHop(hopState) for each 10 ms analysis step.
+  push(samples, onEvent, onHop) {
     const { filters, decim, ring, mask } = this;
     for (let i = 0; i < samples.length; i++) {
       let x = samples[i];
@@ -243,12 +247,12 @@ export class VoiceAnalyzer {
       this.written++;
       if (this.written >= this.nextHopAt) {
         this.nextHopAt += this.hop;
-        this.analyzeHop(onOnset, onHop);
+        this.analyzeHop(onEvent, onHop);
       }
     }
   }
 
-  analyzeHop(onOnset, onHop) {
+  analyzeHop(onEvent, onHop) {
     const n = ++this.hopIndex;
     const { N, ring, mask, re, im, win } = this;
     const end = this.written;
@@ -305,6 +309,8 @@ export class VoiceAnalyzer {
       this.pitchRange.decay(this.decayPerHop);
       this.paceRange.decay(this.decayPerHop);
       this.loudRange.decay(this.decayPerHop);
+      this.levelRange.decay(this.decayPerHop);
+      this.levelRange.add(db);
       if (pace > 0) {
         this.paceRange.add(pace);
         if (this.calib) this.calib.pace.push(pace);
@@ -347,6 +353,7 @@ export class VoiceAnalyzer {
         this.loudRange.add(p.maxDb);
         const st = p.pitchSt || this.pitchSt;
         const ev = {
+          kind: 'onset',
           t: p.t,
           x: clamp01((this.paceEst - rLo) / (rHi - rLo)),
           y: clamp01((st - pLo) / (pHi - pLo)),
@@ -355,7 +362,7 @@ export class VoiceAnalyzer {
           pitch: semisToHz(st),
           pace: this.paceEst,
         };
-        if (onOnset) onOnset(ev);
+        if (onEvent) onEvent(ev);
       }
     }
 
@@ -363,6 +370,13 @@ export class VoiceAnalyzer {
     s.t = t; s.db = db; s.active = active; s.pitch = pitch; s.pace = pace;
     s.x = clamp01((this.paceEst - rLo) / (rHi - rLo));
     s.y = clamp01((this.pitchSt - pLo) / (pHi - pLo));
+
+    // Continuous flow: a small push every few milliseconds while you talk,
+    // aimed at the current pace/pitch, sized by the current level.
+    if (active && n % this.flowEvery === 0 && onEvent) {
+      const [vLo, vHi] = this.levelRange.range();
+      onEvent({ kind: 'flow', t, x: s.x, y: s.y, vol: clamp01(0.1 + (0.8 * (db - vLo)) / (vHi - vLo)), db });
+    }
     if (onHop) onHop(s);
   }
 
@@ -407,15 +421,15 @@ export class VoiceAnalyzer {
 }
 
 // Analyze a whole take at once (for export). Yields to the browser regularly.
-// Returns { onsets: [...], active: Uint8Array per hop, hopSec, t0 }.
+// Returns { events: [...] (time-sorted), active: Uint8Array per hop, hopSec, t0 }.
 export async function analyzeTake(samples, sampleRate, opts, onProgress) {
   const an = new VoiceAnalyzer(sampleRate, opts);
-  const onsets = [];
+  const events = [];
   const active = [];
   let t0 = null;
   const chunk = sampleRate; // one second at a time
   for (let i = 0; i < samples.length; i += chunk) {
-    an.push(samples.subarray(i, Math.min(samples.length, i + chunk)), (ev) => onsets.push(ev), (s) => {
+    an.push(samples.subarray(i, Math.min(samples.length, i + chunk)), (ev) => events.push(ev), (s) => {
       if (t0 === null) t0 = s.t;
       active.push(s.active ? 1 : 0);
     });
@@ -423,6 +437,8 @@ export async function analyzeTake(samples, sampleRate, opts, onProgress) {
     if ((i / chunk) % 4 === 3) await new Promise((r) => setTimeout(r, 0));
   }
   // Flush: let any pending onsets near the end fire by feeding a little silence.
-  an.push(new Float32Array(Math.ceil(sampleRate * 0.15)), (ev) => onsets.push(ev), null);
-  return { onsets, active: Uint8Array.from(active), hopSec: an.hopSec, t0: t0 ?? 0 };
+  an.push(new Float32Array(Math.ceil(sampleRate * 0.15)), (ev) => events.push(ev), null);
+  // Onsets are reported a little after they happen; sort so replay is in time order.
+  events.sort((a, b) => a.t - b.t || (a.kind === b.kind ? 0 : a.kind === 'flow' ? -1 : 1));
+  return { events, active: Uint8Array.from(active), hopSec: an.hopSec, t0: t0 ?? 0 };
 }

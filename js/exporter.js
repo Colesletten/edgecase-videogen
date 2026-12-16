@@ -1,12 +1,12 @@
 // Offline export: one take in, two finished MP4s out (9:16 and 16:9).
 //
-// 1. Re-analyze the raw take (same code as live) → onsets + speaking timeline.
+// 1. Re-analyze the raw take (same code as live) → pushes + speaking timeline.
 // 2. Master the audio: 48 kHz, −14 LUFS, gentle limiter.
 // 3. Replay the deterministic simulation at a fixed 30 fps for each format,
 //    render each frame with WebGL, encode H.264 + AAC with WebCodecs, and mux
 //    to MP4 with the metadata at the front (fast start).
 
-import { EXPORT, PHYSICS } from './config.js';
+import { EXPORT, PHYSICS, GRID } from './config.js';
 import { Field } from './field.js';
 import { FieldRenderer } from './renderer.js';
 import { analyzeTake } from './analyzer.js';
@@ -30,7 +30,7 @@ function speakingLookup(analysis) {
 function makeReplay(analysis, settings) {
   const field = new Field();
   const speaking = speakingLookup(analysis);
-  const onsets = analysis.onsets;
+  const events = analysis.events;
   const P = PHYSICS;
   const dt = 1 / P.simHz;
   let simT = 0;
@@ -40,9 +40,9 @@ function makeReplay(analysis, settings) {
     advance(t) {
       while (simT + dt <= t + 1e-9) {
         simT += dt;
-        while (next < onsets.length && onsets[next].t <= simT) {
-          const e = onsets[next++];
-          field.pulse((e.x * 2 - 1) * P.pulseInset, (e.y * 2 - 1) * P.pulseInset, e.vol, settings);
+        while (next < events.length && events[next].t <= simT) {
+          const e = events[next++];
+          field.pulse((e.x * 2 - 1) * P.pulseInset, (e.y * 2 - 1) * P.pulseInset, e.vol, settings, e.kind);
         }
         field.step(dt, speaking(simT), settings);
       }
@@ -75,10 +75,13 @@ export async function exportTake(take, { settings, analysisOpts, onProgress, sig
   check();
   report('master', 0.05, { lufs: mastered.inputLufs, gainDb: mastered.gainDb });
 
-  // Let the video run on (in silence) until the square has settled after your last word.
+  // Let the video run on (in silence) until the square has settled after your
+  // last word — or, with Return off, hold the finished shape for a moment.
   const lastIdx = analysis.active.lastIndexOf(1);
   const lastSpeech = lastIdx >= 0 ? analysis.t0 + lastIdx * analysis.hopSec : 0;
-  const settledAt = lastSpeech + PHYSICS.silenceHold + PHYSICS.settleRamp + settings.settleTime + EXPORT.tailPadSec;
+  const settledAt = settings.returnToSquare === false
+    ? lastSpeech + EXPORT.holdTailSec
+    : lastSpeech + PHYSICS.silenceHold + PHYSICS.settleRamp + settings.settleTime + EXPORT.tailPadSec;
   const videoDuration = Math.max(duration, Math.min(duration + EXPORT.maxTailSec, settledAt));
   let audioOut = mastered.samples;
   const outLen = Math.round(videoDuration * EXPORT.audioSampleRate);
@@ -143,7 +146,7 @@ export async function exportTake(take, { settings, analysisOpts, onProgress, sig
     const canvas = document.createElement('canvas');
     canvas.width = fmt.width;
     canvas.height = fmt.height;
-    const renderer = new FieldRenderer(canvas, 100 * 100);
+    const renderer = new FieldRenderer(canvas, GRID * GRID);
     renderer.resize(fmt.width, fmt.height);
 
     const video = new MB.CanvasSource(canvas, {
@@ -226,7 +229,7 @@ async function exportRealtime(take, mastered48, analysis, { settings, onProgress
   const replay = makeReplay(analysis, settings);
   const outs = EXPORT.formats.map((fmt) => {
     const canvas = document.createElement('canvas');
-    const renderer = new FieldRenderer(canvas, 100 * 100);
+    const renderer = new FieldRenderer(canvas, GRID * GRID);
     renderer.resize(fmt.width, fmt.height);
     renderer.draw(replay.field.pos, settings);
     const stream = new MediaStream([...canvas.captureStream(EXPORT.fps).getVideoTracks(), ...dest.stream.getAudioTracks()]);

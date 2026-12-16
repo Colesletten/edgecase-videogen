@@ -31,9 +31,10 @@ async function report(name, samples, sr) {
   const res = await analyzeTake(samples, sr, { gateDb: -50 });
   const dur = samples.length / sr;
   const activeSec = res.active.reduce((a, b) => a + b, 0) * res.hopSec;
-  const on = res.onsets;
+  const on = res.events.filter((e) => e.kind === 'onset');
+  const flow = res.events.filter((e) => e.kind === 'flow');
   const f = (v, d = 2) => v.toFixed(d);
-  console.log(`\n${name}: ${f(dur)}s, speaking ${f(activeSec)}s, ${on.length} onsets → ${f(on.length / Math.max(0.1, activeSec))} /s`);
+  console.log(`\n${name}: ${f(dur)}s, speaking ${f(activeSec)}s, ${on.length} onsets → ${f(on.length / Math.max(0.1, activeSec))} /s, ${flow.length} flow pushes → ${f(flow.length / Math.max(0.1, activeSec))} /s`);
   if (on.length) {
     const xs = on.map((e) => e.x), ys = on.map((e) => e.y), vs = on.map((e) => e.vol), ps = on.map((e) => e.pitch), pa = on.map((e) => e.pace);
     console.log(`  pitch Hz  p10 ${f(pct(ps, 0.1), 0)}  p50 ${f(pct(ps, 0.5), 0)}  p90 ${f(pct(ps, 0.9), 0)}`);
@@ -75,8 +76,8 @@ if (files.length) {
   for (const [f0, rate] of [[110, 3], [150, 5], [220, 4], [300, 5]]) {
     const s = synth(sr, { f0, sylRate: rate, seconds: 6 });
     const res = await report(`synthetic f0=${f0}Hz, ${rate} syllables/s`, s, sr);
-    const ok = Math.abs(res.onsets.length / 6 - rate) < rate * 0.25;
-    const pitchOk = res.onsets.every((e) => Math.abs(e.pitch - f0) / f0 < 0.06);
+    const ok = Math.abs(res.events.filter((e) => e.kind === 'onset').length / 6 - rate) < rate * 0.25;
+    const pitchOk = res.events.filter((e) => e.kind === 'onset').every((e) => Math.abs(e.pitch - f0) / f0 < 0.06);
     console.log(`  ${ok ? 'PASS' : 'FAIL'} onset rate · ${pitchOk ? 'PASS' : 'FAIL'} pitch`);
   }
   // Chunking must not change results.
@@ -85,5 +86,5 @@ if (files.length) {
   const an1 = new VoiceAnalyzer(sr), an2 = new VoiceAnalyzer(sr);
   an1.push(s, (e) => a.push(e));
   for (let i = 0; i < s.length; i += 128) an2.push(s.subarray(i, i + 128), (e) => b.push(e));
-  console.log(`\nchunking invariance: ${JSON.stringify(a) === JSON.stringify(b) ? 'PASS' : 'FAIL'} (${a.length} onsets)`);
+  console.log(`\nchunking invariance: ${JSON.stringify(a) === JSON.stringify(b) ? 'PASS' : 'FAIL'} (${a.length} events)`);
 }

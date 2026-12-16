@@ -346,6 +346,11 @@ input[type='range']:focus { outline: none; }
   border-bottom: 0.5px solid var(--line-soft);
 }
 .toggle-row .label { font-size: 10px; }
+.toggles-top { margin: 0 0 10px; border-top: 0; }
+.toggles-top .toggle-row { padding-top: 4px; }
+.toggles-top .small { margin-top: 4px; }
+.ctrl { transition: opacity 0.25s; }
+.ctrl.off { opacity: 0.3; pointer-events: none; }
 .switch {
   position: relative;
   width: 46px; height: 28px;
