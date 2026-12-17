@@ -28,6 +28,10 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&display=swap">
   <link rel="stylesheet" href="styles.css">
+  <script>
+    // Apply the saved color theme before first paint (no white flash in green mode).
+    try { if ((JSON.parse(localStorage.getItem('edgecase.settings.v3')) || {}).theme === 'green') document.documentElement.classList.add('theme-green'); } catch (e) {}
+  </script>
   <script type="importmap">{ "imports": { "mediabunny": "./vendor/mediabunny.min.mjs" } }</script>
   <script type="module" src="js/main.js"></script>
 </head>
@@ -85,6 +89,10 @@
     <div class="sheet-head">
       <h2 class="label">Tune</h2>
       <button class="text-btn label dim" data-close>Done</button>
+    </div>
+    <div class="segs">
+      <div class="seg-row"><span class="label">Style</span><div class="seg label" id="seg-style" role="radiogroup" aria-label="Style"><button role="radio" data-v="scatter">Scatter</button><button role="radio" data-v="sand">Sand plate</button></div></div>
+      <div class="seg-row"><span class="label">Color</span><div class="seg label" id="seg-theme" role="radiogroup" aria-label="Color"><button role="radio" data-v="mono">B&amp;W</button><button role="radio" data-v="green">Green</button></div></div>
     </div>
     <div class="toggles toggles-top">
       <div class="toggle-row"><div><span class="label">Return to square</span><div id="return-sub" class="small dim">On · settles after you stop</div></div><button class="switch" id="t-return" role="switch" aria-checked="true"><i></i></button></div>

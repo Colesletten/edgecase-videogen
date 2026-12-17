@@ -1,6 +1,6 @@
 // Offline support. App files: network first (so updates show up right away),
 // falling back to the cache when offline. Fonts: cache first.
-const CACHE = 'edgecase-v2';
+const CACHE = 'edgecase-v3';
 const SHELL = [
   './',
   'index.html',
@@ -9,6 +9,8 @@ const SHELL = [
   'js/main.js',
   'js/config.js',
   'js/field.js',
+  'js/sand.js',
+  'js/engines.js',
   'js/renderer.js',
   'js/analyzer.js',
   'js/audio-input.js',

@@ -157,6 +157,12 @@ export class VoiceAnalyzer {
     for (let i = 0; i < this.N; i++) this.win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / this.N);
     this.kLo = Math.max(1, Math.ceil((A.fluxBandLow * this.N) / this.rate));
     this.kHi = Math.min(this.N / 2, Math.floor((A.fluxBandHigh * this.N) / this.rate));
+    // Vowel-color bands: FFT bin ranges, plus a tilt that evens out the voice's
+    // natural fall-off toward high frequencies so every band gets a fair say.
+    const edges = A.bandEdges.map((f) => Math.min(this.N / 2, Math.round((f * this.N) / this.rate)));
+    this.bandK = edges;
+    this.bandTilt = edges.slice(0, -1).map((k, b) => Math.sqrt((A.bandEdges[b] + A.bandEdges[b + 1]) / 2 / 500));
+    this.bands = new Float32Array(edges.length - 1);
     this.prevY = new Float64Array(this.N / 2 + 1).fill(NaN);
     this.yinBuf = new Float64Array(this.W + this.tauMax + 1);
     this.yinD = new Float64Array(this.tauMax + 1);
@@ -375,9 +381,24 @@ export class VoiceAnalyzer {
     // aimed at the current pace/pitch, sized by the current level.
     if (active && n % this.flowEvery === 0 && onEvent) {
       const [vLo, vHi] = this.levelRange.range();
-      onEvent({ kind: 'flow', t, x: s.x, y: s.y, vol: clamp01(0.1 + (0.8 * (db - vLo)) / (vHi - vLo)), db });
+      onEvent({ kind: 'flow', t, x: s.x, y: s.y, vol: clamp01(0.1 + (0.8 * (db - vLo)) / (vHi - vLo)), db, bands: this.vowelColor(re, im) });
     }
     if (onHop) onHop(s);
+  }
+
+  // Balance of energy across the six voice bands, summing to 1 (a fresh array each call).
+  vowelColor(re, im) {
+    const K = this.bandK, out = new Array(K.length - 1);
+    let total = 0;
+    for (let b = 0; b < out.length; b++) {
+      let p = 0;
+      for (let k = K[b]; k < K[b + 1]; k++) p += re[k] * re[k] + im[k] * im[k];
+      const v = Math.sqrt(p / Math.max(1, K[b + 1] - K[b])) * this.bandTilt[b];
+      out[b] = v * v; // squared again: sharpens the contrast between vowels
+      total += out[b];
+    }
+    for (let b = 0; b < out.length; b++) out[b] = total > 0 ? out[b] / total : 1 / out.length;
+    return out;
   }
 
   // YIN pitch estimate on the most recent window; returns Hz or 0 (unvoiced).

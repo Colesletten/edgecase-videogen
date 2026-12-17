@@ -6,14 +6,14 @@ import { GRID, PHYSICS } from './config.js';
 
 // Small, fast integer hash (lowbias32). Used as a seeded random source that
 // depends only on (seed, push number, particle number), never on timing.
-function hash32(x) {
+export function hash32(x) {
   x |= 0;
   x ^= x >>> 16; x = Math.imul(x, 0x7feb352d);
   x ^= x >>> 15; x = Math.imul(x, 0x846ca68b);
   x ^= x >>> 16;
   return x >>> 0;
 }
-function rand01(seed, a, b) {
+export function rand01(seed, a, b) {
   return hash32(hash32(seed ^ Math.imul(a + 1, 0x9e3779b1)) ^ Math.imul(b + 1, 0x85ebca77)) / 4294967296;
 }
 // Salts so each random choice draws from its own stream.
@@ -23,8 +23,15 @@ const S_PULSE = 9_000_000; // per-push values (shape, swirl, wander)
 const smooth = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
 const lerp = (a, b, t) => a + (b - a) * t;
 
+// Camera for the flat (scatter) style: straight down, no perspective.
+export const FLAT_CAMERA = { rot: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]), dist: 0, zoom: 1 };
+
 export class Field {
   constructor(grid = GRID) {
+    this.style = 'scatter';
+    this.dims = 2;          // x, y per particle
+    this.camera = FLAT_CAMERA;
+    this.lum = null;        // no per-particle shading
     this.grid = grid;
     this.count = grid * grid;
     this.home = new Float32Array(this.count * 2);
@@ -63,6 +70,15 @@ export class Field {
     this.recallT = 0;
     this.still = false;
   }
+
+  // A voice event from the analyzer (x = pace, y = pitch, both 0…1).
+  event(ev, settings) {
+    const k = PHYSICS.pulseInset;
+    this.pulse((ev.x * 2 - 1) * k, (ev.y * 2 - 1) * k, ev.vol, settings, ev.kind);
+  }
+  // A tap on the screen, in square space.
+  tap(x, y, settings) { this.pulse(x, y, 0.72, settings); }
+  shade() {}
 
   // Push particles away from (cx, cy) in square space. vol is 0…1.
   // kind 'onset' = a syllable accent; 'flow' = one of the continuous small pushes.

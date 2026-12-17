@@ -4,27 +4,55 @@
 import { GRID } from './config.js';
 
 const VERT = `
-attribute vec2 a_pos;
+attribute vec3 a_pos;   // x, y in square space (−1…1 = the starting square), z = height
+attribute float a_lum;  // per-dot brightness (shadows); 1 when unused
 uniform vec2 u_res;
 uniform vec2 u_center;
-uniform float u_half;
+uniform float u_half;   // pixels per square unit
 uniform float u_size;
+uniform mat3 u_rot;     // camera orientation (identity = straight down)
+uniform float u_dist;   // camera distance; 0 = no perspective
+uniform float u_zoom;
+uniform float u_glow;   // > 0: draw a faint halo around each dot (green phosphor)
+varying float v_a;
+varying float v_size;
+varying float v_ps;
 void main() {
-  vec2 px = u_center + vec2(a_pos.x, -a_pos.y) * u_half;
+  vec3 p = u_rot * a_pos;
+  float s = (u_dist > 0.0 ? u_dist / max(0.2, u_dist - p.z) : 1.0) * u_zoom;
+  vec2 px = u_center + vec2(p.x, -p.y) * u_half * s;
   vec2 clip = px / u_res * 2.0 - 1.0;
   gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
-  gl_PointSize = u_size;
+  float sz = u_size * s;
+  v_size = max(1.0, sz);
+  v_ps = v_size + (u_glow > 0.0 ? 2.0 : 0.0);
+  gl_PointSize = v_ps;
+  v_a = a_lum * min(1.0, sz * sz); // dots smaller than a pixel fade instead of vanishing
 }`;
 
 const FRAG = `
 precision highp float;
-uniform float u_size;
 uniform float u_alpha;
+uniform float u_glow;
+uniform vec3 u_ink;
+varying float v_a;
+varying float v_size;
+varying float v_ps;
 void main() {
   // Dots of 1–2 px are solid pixels (crisp grid); bigger dots get round, smooth edges.
-  float d = length(gl_PointCoord - 0.5) * u_size;
-  float a = u_size <= 2.0 ? 1.0 : clamp(u_size * 0.5 - d + 0.5, 0.0, 1.0);
-  gl_FragColor = vec4(1.0, 1.0, 1.0, a * u_alpha);
+  vec2 q = (gl_PointCoord - 0.5) * v_ps;
+  float a;
+  if (u_glow > 0.0) {
+    // Solid core plus a one-pixel halo. Besides the phosphor look, the halo keeps
+    // the color saturated after video compression (which stores color at half size).
+    float core = v_size * 0.5;
+    float e = max(abs(q.x), abs(q.y)) - core;
+    a = e <= 0.0 ? 1.0 : u_glow * (1.0 - 0.35 * clamp(length(q) - core - 0.5, 0.0, 1.0));
+  } else {
+    float d = length(q);
+    a = v_size <= 2.0 ? 1.0 : clamp(v_size * 0.5 - d + 0.5, 0.0, 1.0);
+  }
+  gl_FragColor = vec4(u_ink, a * v_a * u_alpha);
 }`;
 
 // Full-screen triangle used to fade the previous frame when trails are on.
@@ -92,17 +120,19 @@ export class FieldRenderer {
     this.gl = gl;
 
     this.prog = program(gl, VERT, FRAG);
+    const U = (n) => gl.getUniformLocation(this.prog, n);
     this.loc = {
       pos: gl.getAttribLocation(this.prog, 'a_pos'),
-      res: gl.getUniformLocation(this.prog, 'u_res'),
-      center: gl.getUniformLocation(this.prog, 'u_center'),
-      half: gl.getUniformLocation(this.prog, 'u_half'),
-      size: gl.getUniformLocation(this.prog, 'u_size'),
-      alpha: gl.getUniformLocation(this.prog, 'u_alpha'),
+      lum: gl.getAttribLocation(this.prog, 'a_lum'),
+      res: U('u_res'), center: U('u_center'), half: U('u_half'), size: U('u_size'),
+      rot: U('u_rot'), dist: U('u_dist'), zoom: U('u_zoom'), alpha: U('u_alpha'), ink: U('u_ink'), glow: U('u_glow'),
     };
     this.posBuf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, this.posBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, this.count * 8, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, this.count * 12, gl.DYNAMIC_DRAW);
+    this.lumBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.lumBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, this.count * 4, gl.DYNAMIC_DRAW);
 
     this.fadeProg = program(gl, FADE_VERT, FADE_FRAG);
     this.fadeLoc = {
@@ -128,9 +158,10 @@ export class FieldRenderer {
 
   clear() { this.needsClear = true; }
 
-  // positions: Float32Array of x,y pairs in square space.
+  // engine: a Field (flat) or SandPlate (3D) — positions, camera and shading.
   // alpha < 1 dims the dots (the home screen's slow brightness "breathing").
-  draw(positions, settings, { alpha = 1, trails = false } = {}) {
+  // ink: dot color [r, g, b] in 0…1.
+  draw(engine, settings, { alpha = 1, trails = false, ink = [1, 1, 1], glow = 0 } = {}) {
     if (this.lost) return;
     const gl = this.gl;
     const w = this.canvas.width;
@@ -167,13 +198,30 @@ export class FieldRenderer {
     gl.uniform1f(this.loc.half, L.half);
     gl.uniform1f(this.loc.size, L.size);
     gl.uniform1f(this.loc.alpha, alpha);
+    gl.uniform3f(this.loc.ink, ink[0], ink[1], ink[2]);
+    gl.uniform1f(this.loc.glow, glow);
+    const cam = engine.camera;
+    gl.uniformMatrix3fv(this.loc.rot, false, cam.rot);
+    gl.uniform1f(this.loc.dist, cam.dist);
+    gl.uniform1f(this.loc.zoom, cam.zoom);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, this.posBuf);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, positions);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, engine.pos);
     gl.enableVertexAttribArray(this.loc.pos);
-    gl.vertexAttribPointer(this.loc.pos, 2, gl.FLOAT, false, 0, 0);
+    gl.vertexAttribPointer(this.loc.pos, engine.dims, gl.FLOAT, false, 0, 0);
+    if (engine.lum) {
+      engine.shade();
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.lumBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, engine.lum);
+      gl.enableVertexAttribArray(this.loc.lum);
+      gl.vertexAttribPointer(this.loc.lum, 1, gl.FLOAT, false, 0, 0);
+    } else {
+      gl.disableVertexAttribArray(this.loc.lum);
+      gl.vertexAttrib1f(this.loc.lum, 1);
+    }
     gl.drawArrays(gl.POINTS, 0, this.count);
     gl.disableVertexAttribArray(this.loc.pos);
+    if (engine.lum) gl.disableVertexAttribArray(this.loc.lum);
   }
 
   dispose() {

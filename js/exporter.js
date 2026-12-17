@@ -2,12 +2,12 @@
 //
 // 1. Re-analyze the raw take (same code as live) → pushes + speaking timeline.
 // 2. Master the audio: 48 kHz, −14 LUFS, gentle limiter.
-// 3. Replay the deterministic simulation at a fixed 30 fps for each format,
-//    render each frame with WebGL, encode H.264 + AAC with WebCodecs, and mux
-//    to MP4 with the metadata at the front (fast start).
+// 3. Replay the deterministic simulation once at a fixed 30 fps, render every
+//    frame for both formats with WebGL, encode H.264 + AAC with WebCodecs, and
+//    mux each to MP4 with the metadata at the front (fast start).
 
-import { EXPORT, PHYSICS, GRID } from './config.js';
-import { Field } from './field.js';
+import { EXPORT, PHYSICS, GRID, SAND, THEMES } from './config.js';
+import { makeEngine } from './engines.js';
 import { FieldRenderer } from './renderer.js';
 import { analyzeTake } from './analyzer.js';
 import { resample, masterVoice } from './loudness.js';
@@ -26,9 +26,9 @@ function speakingLookup(analysis) {
   };
 }
 
-// Replays the take through a fresh Field. Call advance(t) once per frame.
+// Replays the take through a fresh engine. Call advance(t) once per frame.
 function makeReplay(analysis, settings) {
-  const field = new Field();
+  const field = makeEngine(settings.style);
   const speaking = speakingLookup(analysis);
   const events = analysis.events;
   const P = PHYSICS;
@@ -40,10 +40,7 @@ function makeReplay(analysis, settings) {
     advance(t) {
       while (simT + dt <= t + 1e-9) {
         simT += dt;
-        while (next < events.length && events[next].t <= simT) {
-          const e = events[next++];
-          field.pulse((e.x * 2 - 1) * P.pulseInset, (e.y * 2 - 1) * P.pulseInset, e.vol, settings, e.kind);
-        }
+        while (next < events.length && events[next].t <= simT) field.event(events[next++], settings);
         field.step(dt, speaking(simT), settings);
       }
     },
@@ -80,7 +77,7 @@ export async function exportTake(take, { settings, analysisOpts, onProgress, sig
   const lastIdx = analysis.active.lastIndexOf(1);
   const lastSpeech = lastIdx >= 0 ? analysis.t0 + lastIdx * analysis.hopSec : 0;
   const settledAt = settings.returnToSquare === false
-    ? lastSpeech + EXPORT.holdTailSec
+    ? lastSpeech + (settings.style === 'sand' ? SAND.tailSec : EXPORT.holdTailSec)
     : lastSpeech + PHYSICS.silenceHold + PHYSICS.settleRamp + settings.settleTime + EXPORT.tailPadSec;
   const videoDuration = Math.max(duration, Math.min(duration + EXPORT.maxTailSec, settledAt));
   let audioOut = mastered.samples;
@@ -113,97 +110,99 @@ export async function exportTake(take, { settings, analysisOpts, onProgress, sig
 
   await clearExports();
   const useDisk = await opfsSupported();
-  const results = [];
-  const formats = EXPORT.formats;
   const fps = EXPORT.fps;
   const frames = Math.max(1, Math.round(videoDuration * fps));
-  const perFormat = 0.95 / formats.length;
+  const theme = THEMES[settings.theme] || THEMES.mono;
+  const ink = theme.ink, glow = theme.glow;
 
-  for (let fi = 0; fi < formats.length; fi++) {
-    const fmt = formats[fi];
-    const base = 0.05 + fi * perFormat;
-    report('render', base, { format: fmt });
-
-    // Where the file goes: on-device storage if possible, memory otherwise.
-    let disk = null;
-    let target;
-    if (useDisk) {
-      try {
-        disk = new OpfsFile(fmt.file);
-        await disk.open();
-        target = new MB.StreamTarget(disk.writable(), { chunked: true, chunkSize: 8 * 1024 * 1024 });
-      } catch {
-        disk = null;
-      }
+  // Set up both formats: a canvas, a renderer, encoders and a file each.
+  const outs = [];
+  const cleanup = async () => {
+    for (const o of outs) {
+      try { await o.output.cancel(); } catch { /* not started or already done */ }
+      if (o.disk) try { await o.disk.close(); } catch { /* ignore */ }
+      o.renderer.dispose();
     }
-    if (!target) target = new MB.BufferTarget();
-
-    const output = new MB.Output({
-      format: new MB.Mp4OutputFormat({ fastStart: disk ? 'reserve' : 'in-memory' }),
-      target,
-    });
-
-    const canvas = document.createElement('canvas');
-    canvas.width = fmt.width;
-    canvas.height = fmt.height;
-    const renderer = new FieldRenderer(canvas, GRID * GRID);
-    renderer.resize(fmt.width, fmt.height);
-
-    const video = new MB.CanvasSource(canvas, {
-      codec: 'avc',
-      quality: videoQuality,
-      keyFrameInterval: EXPORT.keyFrameSec,
-      latencyMode: 'quality',
-    });
-    const audio = new MB.AudioBufferSource({ codec: 'aac', quality: audioQuality });
-    const audioPackets = Math.ceil((audioOut.length / 1024) * 1.35) + 64;
-    output.addVideoTrack(video, { frameRate: fps, maximumPacketCount: frames + 8 });
-    output.addAudioTrack(audio, { maximumPacketCount: audioPackets });
-
-    try {
-      await output.start();
-      const replay = makeReplay(analysis, settings);
-      const sr = EXPORT.audioSampleRate;
-      let audioSent = 0;
-      const total = audioOut.length;
-      for (let f = 0; f < frames; f++) {
-        const t = f / fps;
-        // Keep audio about a second ahead of video so the file interleaves neatly.
-        const wantAudio = Math.min(total, Math.ceil((t + 1) * sr));
-        if (wantAudio > audioSent) {
-          await audio.add(makeAudioBuffer(audioOut, audioSent, wantAudio));
-          audioSent = wantAudio;
-        }
-        replay.advance(t);
-        renderer.draw(replay.field.pos, settings, { trails: settings.trails });
-        await video.add(t, 1 / fps);
-        if (f % 15 === 0) {
-          check();
-          report('render', base + perFormat * (f / frames), { format: fmt });
-          if (f % 60 === 0) await tick();
+  };
+  try {
+    for (const fmt of EXPORT.formats) {
+      // Where the file goes: on-device storage if possible, memory otherwise.
+      let disk = null;
+      let target = null;
+      if (useDisk) {
+        try {
+          disk = new OpfsFile(fmt.file);
+          await disk.open();
+          target = new MB.StreamTarget(disk.writable(), { chunked: true, chunkSize: 8 * 1024 * 1024 });
+        } catch {
+          disk = null;
         }
       }
-      if (audioSent < total) await audio.add(makeAudioBuffer(audioOut, audioSent, total));
-      video.close();
-      audio.close();
-      report('finalize', base + perFormat * 0.99, { format: fmt });
-      await output.finalize();
-    } catch (err) {
-      try { await output.cancel(); } catch { /* already failed */ }
-      if (disk) try { await disk.close(); } catch { /* ignore */ }
-      renderer.dispose();
-      throw err;
+      if (!target) target = new MB.BufferTarget();
+      const output = new MB.Output({
+        format: new MB.Mp4OutputFormat({ fastStart: disk ? 'reserve' : 'in-memory' }),
+        target,
+      });
+      const canvas = document.createElement('canvas');
+      canvas.width = fmt.width;
+      canvas.height = fmt.height;
+      const renderer = new FieldRenderer(canvas, GRID * GRID);
+      renderer.resize(fmt.width, fmt.height);
+      const video = new MB.CanvasSource(canvas, {
+        codec: 'avc',
+        quality: videoQuality,
+        keyFrameInterval: EXPORT.keyFrameSec,
+        latencyMode: 'quality',
+      });
+      const audio = new MB.AudioBufferSource({ codec: 'aac', quality: audioQuality });
+      output.addVideoTrack(video, { frameRate: fps, maximumPacketCount: frames + 8 });
+      output.addAudioTrack(audio, { maximumPacketCount: Math.ceil((audioOut.length / 1024) * 1.35) + 64 });
+      outs.push({ fmt, disk, target, output, renderer, video, audio });
     }
-    renderer.dispose();
+    for (const o of outs) await o.output.start();
 
+    const replay = makeReplay(analysis, settings);
+    const sr = EXPORT.audioSampleRate;
+    let audioSent = 0;
+    const total = audioOut.length;
+    const both = { label: 'Both formats' };
+    for (let f = 0; f < frames; f++) {
+      const t = f / fps;
+      // Keep audio about a second ahead of video so the files interleave neatly.
+      const wantAudio = Math.min(total, Math.ceil((t + 1) * sr));
+      if (wantAudio > audioSent) {
+        for (const o of outs) await o.audio.add(makeAudioBuffer(audioOut, audioSent, wantAudio));
+        audioSent = wantAudio;
+      }
+      replay.advance(t);
+      for (const o of outs) o.renderer.draw(replay.field, settings, { trails: settings.trails, ink, glow });
+      for (const o of outs) await o.video.add(t, 1 / fps);
+      if (f % 15 === 0) {
+        check();
+        report('render', 0.05 + 0.93 * (f / frames), { format: both });
+        if (f % 60 === 0) await tick();
+      }
+    }
+    if (audioSent < total) for (const o of outs) await o.audio.add(makeAudioBuffer(audioOut, audioSent, total));
+    report('finalize', 0.98, { format: both });
+    for (const o of outs) { o.video.close(); o.audio.close(); }
+    for (const o of outs) await o.output.finalize();
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
+
+  const results = [];
+  for (const o of outs) {
+    o.renderer.dispose();
     let file;
-    if (disk) {
-      await disk.close();
-      file = await disk.getFile();
+    if (o.disk) {
+      await o.disk.close();
+      file = await o.disk.getFile();
     } else {
-      file = new File([target.buffer], fmt.file, { type: 'video/mp4' });
+      file = new File([o.target.buffer], o.fmt.file, { type: 'video/mp4' });
     }
-    results.push({ ...fmt, file, duration: videoDuration });
+    results.push({ ...o.fmt, file, duration: videoDuration });
   }
   report('done', 1);
   return { files: results, lufs: mastered.inputLufs, gainDb: mastered.gainDb };
@@ -231,7 +230,7 @@ async function exportRealtime(take, mastered48, analysis, { settings, onProgress
     const canvas = document.createElement('canvas');
     const renderer = new FieldRenderer(canvas, GRID * GRID);
     renderer.resize(fmt.width, fmt.height);
-    renderer.draw(replay.field.pos, settings);
+    renderer.draw(replay.field, settings, { ink: (THEMES[settings.theme] || THEMES.mono).ink, glow: (THEMES[settings.theme] || THEMES.mono).glow });
     const stream = new MediaStream([...canvas.captureStream(EXPORT.fps).getVideoTracks(), ...dest.stream.getAudioTracks()]);
     const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: EXPORT.videoBitrate, audioBitsPerSecond: 192_000 });
     const chunks = [];
@@ -250,7 +249,7 @@ async function exportRealtime(take, mastered48, analysis, { settings, onProgress
       if (t >= duration) return resolve();
       if (t >= 0) {
         replay.advance(t);
-        outs.forEach((o) => o.renderer.draw(replay.field.pos, settings, { trails: settings.trails }));
+        outs.forEach((o) => o.renderer.draw(replay.field, settings, { trails: settings.trails, ink: (THEMES[settings.theme] || THEMES.mono).ink, glow: (THEMES[settings.theme] || THEMES.mono).glow }));
       }
       onProgress && onProgress({ stage: 'render', p: 0.05 + 0.95 * Math.max(0, t / duration), format: { label: 'Both formats · real time' } });
       requestAnimationFrame(loop);

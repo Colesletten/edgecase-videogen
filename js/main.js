@@ -2,8 +2,8 @@
 // Modes: idle (no audio yet) → live (mic on, field reacts) → recording →
 // rendering (export sheet) → share (share sheet) → back to live.
 
-import { DEFAULT_SETTINGS, SETTING_CONTROLS, PHYSICS, EXPORT, STORAGE_KEYS, GRID } from './config.js';
-import { Field } from './field.js';
+import { DEFAULT_SETTINGS, SETTING_CONTROLS, PHYSICS, EXPORT, STORAGE_KEYS, GRID, THEMES } from './config.js';
+import { makeEngine } from './engines.js';
 import { FieldRenderer, squareLayout } from './renderer.js';
 import { VoiceAnalyzer } from './analyzer.js';
 import { MicInput, decodeFile } from './audio-input.js';
@@ -15,7 +15,17 @@ const $ = (s) => document.querySelector(s);
 function load(key, fallback) {
   try { const v = JSON.parse(localStorage.getItem(key)); return v ?? fallback; } catch { return fallback; }
 }
-const settings = { ...DEFAULT_SETTINGS, ...load(STORAGE_KEYS.settings, {}) };
+// v3 brought new defaults (smaller square, quieter threshold, sand plate); older
+// saved settings carry over everything else.
+function loadSettings() {
+  const now = load(STORAGE_KEYS.settings, null);
+  if (now) return { ...DEFAULT_SETTINGS, ...now };
+  const old = load(STORAGE_KEYS.settingsOld, {});
+  const { spacing, noiseGate, ...keep } = old;
+  return { ...DEFAULT_SETTINGS, ...keep };
+}
+const settings = loadSettings();
+if (!THEMES[settings.theme]) settings.theme = 'mono';
 let calibration = load(STORAGE_KEYS.calibration, null);
 const saveSettings = () => localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(settings));
 
@@ -29,9 +39,9 @@ function setMode(m) {
   $('#btn-record').setAttribute('aria-label', m === 'recording' ? 'Stop' : 'Record');
 }
 
-// ── Field + renderer ─────────────────────────────────────────────────────────
+// ── Engine + renderer ────────────────────────────────────────────────────────
 const canvas = $('#field');
-const field = new Field();
+let field = makeEngine(settings.style); // the particle engine for the current style
 let renderer;
 try {
   renderer = new FieldRenderer(canvas, field.count);
@@ -63,11 +73,10 @@ mic.onEnded = () => { toast('Mic stopped · tap to restart'); setMode('live'); }
 // Each push from the voice: 'onset' (a syllable accent) or 'flow' (the continuous stream).
 function onVoiceEvent(ev) {
   if (mode === 'rendering' || mode === 'share') return;
-  firePulse(ev.x, ev.y, ev.vol, ev.kind);
+  firePulse(ev.x, ev.y, ev.vol, ev.kind, ev);
 }
-function firePulse(x01, y01, vol, kind = 'onset') {
-  const k = PHYSICS.pulseInset;
-  field.pulse((x01 * 2 - 1) * k, (y01 * 2 - 1) * k, vol, settings, kind);
+function firePulse(x01, y01, vol, kind = 'onset', extra = {}) {
+  field.event({ kind, x: x01, y: y01, vol, ...extra }, settings);
   if (settings.debug && kind === 'onset') { const a = $('#aim'); a.classList.remove('flash'); void a.offsetWidth; a.classList.add('flash'); }
 }
 
@@ -123,7 +132,9 @@ let recordStartedAt = 0;
 async function startRecording() {
   if (!(await startAudio())) return;
   rangesAtRecordStart = analyzer.snapshotRanges();
-  // Every take starts from a clean square, so the preview matches the video.
+  // Every take starts from a clean square and a fresh listener (with the same
+  // learned voice ranges), so the preview hears exactly what the export hears.
+  analyzer = new VoiceAnalyzer(mic.sampleRate, { gateDb: settings.noiseGate, calibration, ranges: rangesAtRecordStart });
   field.reset();
   renderer.clear();
   mic.startRecording();
@@ -186,7 +197,7 @@ async function runExport(take, analysisOpts) {
       onProgress: ({ stage, p, format }) => {
         const label = stage === 'analyze' ? 'Listening back'
           : stage === 'master' ? 'Mastering audio'
-          : stage === 'finalize' ? 'Finishing ' + (format ? format.label : '')
+          : stage === 'finalize' ? 'Finishing'
           : stage === 'done' ? 'Done'
           : format ? format.label : 'Rendering';
         setProgress(p, label);
@@ -370,6 +381,7 @@ function buildControls() {
     sync();
     wrap._sync = sync;
     wrap._needsReturn = !!c.needsReturn;
+    wrap._styles = c.styles || null;
     controls.appendChild(wrap);
   }
 }
@@ -381,14 +393,37 @@ function syncReturn() {
   const on = settings.returnToSquare !== false;
   setSwitch(tReturn, on);
   $('#return-sub').textContent = on ? 'On · settles after you stop' : 'Off · every take leaves its own shape';
-  controls.querySelectorAll('.ctrl').forEach((w) => w.classList.toggle('off', !on && w._needsReturn));
+  // Dim sliders that don't apply right now.
+  controls.querySelectorAll('.ctrl').forEach((w) => w.classList.toggle('off',
+    (!on && w._needsReturn) || (w._styles && !w._styles.includes(settings.style))));
 }
+
+// Style (scatter / sand plate) and color (black & white / green phosphor).
+const segStyle = $('#seg-style'), segTheme = $('#seg-theme');
+function setSeg(el, v) { el.querySelectorAll('button').forEach((b) => b.setAttribute('aria-checked', b.dataset.v === v ? 'true' : 'false')); }
+function applyStyle(style) {
+  if (field.style !== style) { field = makeEngine(style); renderer.clear(); }
+  settings.style = style;
+  setSeg(segStyle, style);
+  syncReturn();
+  saveSettings();
+}
+function applyTheme(theme) {
+  settings.theme = THEMES[theme] ? theme : 'mono';
+  setSeg(segTheme, settings.theme);
+  document.documentElement.classList.toggle('theme-green', settings.theme === 'green');
+  renderer.clear();
+  saveSettings();
+}
+segStyle.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b && (mode === 'live' || mode === 'idle')) applyStyle(b.dataset.v); });
+segTheme.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) applyTheme(b.dataset.v); });
 tReturn.addEventListener('click', () => {
   settings.returnToSquare = settings.returnToSquare === false;
   syncReturn();
   saveSettings();
 });
-syncReturn();
+applyStyle(settings.style);
+applyTheme(settings.theme);
 tTrails.addEventListener('click', () => { settings.trails = !settings.trails; setSwitch(tTrails, settings.trails); renderer.clear(); saveSettings(); });
 tDebug.addEventListener('click', () => toggleDebug());
 function toggleDebug(force) {
@@ -413,7 +448,7 @@ $('#btn-settings').addEventListener('click', () => { if (mode === 'live' || mode
 $('#btn-reset-square').addEventListener('click', () => field.recall());
 $('#btn-defaults').addEventListener('click', () => {
   const keepDebug = settings.debug;
-  Object.assign(settings, DEFAULT_SETTINGS, { debug: keepDebug });
+  Object.assign(settings, DEFAULT_SETTINGS, { debug: keepDebug, style: settings.style, theme: settings.theme });
   controls.querySelectorAll('.ctrl').forEach((w) => w._sync());
   setSwitch(tTrails, settings.trails);
   syncReturn();
@@ -479,7 +514,7 @@ canvas.addEventListener('pointerdown', async (e) => {
   if (mode === 'idle') { startAudio(); }
   if (mode === 'idle' || mode === 'live') {
     const p = screenToSquare(e.clientX, e.clientY);
-    field.pulse(p.x, p.y, 0.72, settings);
+    field.tap(p.x, p.y, settings);
   }
 });
 $('#hint').addEventListener('click', () => { if (mode === 'idle') startAudio(); });
@@ -497,6 +532,8 @@ addEventListener('keydown', (e) => {
   else if (k === 'r') field.recall();
   else if (k === 'c') calibrate();
   else if (k === 'd') toggleDebug();
+  else if (k === 's' && (mode === 'live' || mode === 'idle')) applyStyle(settings.style === 'sand' ? 'scatter' : 'sand');
+  else if (k === 'g') applyTheme(settings.theme === 'green' ? 'mono' : 'green');
 });
 
 // ── Small UI helpers ─────────────────────────────────────────────────────────
@@ -551,7 +588,7 @@ function frame(now) {
   const wantBreath = (mode === 'idle' || mode === 'live' || mode === 'share') && field.settled ? 1 : 0;
   breath += (wantBreath - breath) * Math.min(1, dt * 1.5);
   const wave = 0.5 - 0.5 * Math.cos((now / 1000) * ((Math.PI * 2) / BREATH_SEC));
-  renderer.draw(field.pos, settings, { alpha: 1 - breath * PHYSICS.breath * wave, trails: settings.trails });
+  renderer.draw(field, settings, { alpha: 1 - breath * PHYSICS.breath * wave, trails: settings.trails, ink: THEMES[settings.theme].ink, glow: THEMES[settings.theme].glow });
 
   if (mode === 'recording') $('#timer-text').textContent = fmtTime(mic.recorded / mic.sampleRate);
   if (settings.debug) updateDebug();
@@ -583,4 +620,4 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 // For testing from the console.
-window.edgecase = { field, settings, exportTake, get analyzer() { return analyzer; }, runExport, firePulse };
+window.edgecase = { get field() { return field; }, settings, exportTake, get analyzer() { return analyzer; }, runExport, firePulse };

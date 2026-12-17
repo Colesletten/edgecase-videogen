@@ -81,9 +81,9 @@ icon('icon-maskable-512.png', 512, 0.46);
 icon('favicon-32.png', 32, 0.7, 5);
 
 // Splash screens: exactly what the app shows on launch (200 × 200 grid at the
-// default 1 px dots / 4 px spacing), snapped to whole pixels the same way the
+// default 1 px dots / 3 px spacing), snapped to whole pixels the same way the
 // app does (see squareLayout in js/renderer.js).
-const GRID = 200, SIZE = 1, SPACING = 4;
+const GRID = 200, SIZE = 1, SPACING = 3;
 function pixelGrid(w, h) {
   const img = new Uint8Array(w * h);
   const unit = Math.min(w, h) / 1080;

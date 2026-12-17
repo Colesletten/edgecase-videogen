@@ -2,7 +2,14 @@
 
 App for generating videos for my AI + Design thought leadership project, Edge Case.
 
-Talk, and a 200 × 200 square of white dots streams apart with your voice: **pace** moves the action left/right, **pitch** moves it up/down, **volume** sets how hard it pushes and how many dots go (whisper and most stay put). Stop talking and it slides back into a perfect square — or switch **Return to square** off in Tune and every take leaves its own shape. Tap Stop and you get two finished videos from the same take:
+Talk, and a 200 × 200 square of dots reacts to your voice. Two styles, picked in **Tune**:
+
+- **Sand plate** (default): the dots are sand on an invisible black plate, seen in 3D, that vibrates with your voice. Sand jumps off the parts that shake and collects on the lines that stay still, drawing symmetric figures. **Pitch** picks the pattern (higher = more lines), **vowel sounds** ("oo", "ah", "ee") mix six pattern layers, **volume** sets how high sand jumps, each **syllable** sends a ring rolling out from the center, and **pace** sets how fast the patterns change. The first ~1.5 seconds of a take set the plate's personality: square, round or star-shaped, its symmetry, and which way the camera orbits.
+- **Scatter**: the original flat version. **Pace** moves the action left/right, **pitch** up/down, **volume** sets how hard it pushes and how many dots go.
+
+Stop talking and the dots slide back into a perfect square — or switch **Return to square** off and every take leaves its own shape. **Color** switches the whole app, and the videos, between pure black & white and green-phosphor monitor green.
+
+Tap Stop and you get two finished videos from the same take:
 
 - `edge-case-vertical-9x16.mp4`, 1080 × 1920 (Reels, Shorts, LinkedIn mobile)
 - `edge-case-horizontal-16x9.mp4`, 1920 × 1080 (Substack, YouTube, LinkedIn desktop)
@@ -24,7 +31,7 @@ python3 -m http.server 8173
 
 Then open http://localhost:8173 in Chrome or Safari. The mic works on `localhost` without a certificate.
 
-Keyboard: `Space` record/stop · `H` hide UI · `R` reset the square · `C` calibrate · `D` debug.
+Keyboard: `Space` record/stop · `H` hide UI · `R` reset the square · `S` switch style · `G` green / black & white · `C` calibrate · `D` debug.
 
 ## Hosting
 
@@ -39,7 +46,7 @@ The repo is served by GitHub Pages straight from `main` (no build step). Every p
 
 H.264 High, yuv420p, constant 30 fps, ~16 Mbps · AAC-LC 48 kHz stereo (320 kbps where the device allows) · −14 LUFS with a −1.5 dBFS limiter · metadata at the front of the file (fast start). Each video runs on a few seconds after your last word so it ends on the settled square (or, with Return off, holds the finished shape).
 
-The square is about 55% of the frame's short side. In the 9:16 video it sits between 34% and 66% of the height, clear of the top 15% and bottom 20% that Instagram and Shorts cover.
+The square is about 55% of the frame's short side. In the 9:16 video it sits between 34% and 66% of the height; the sand plate spreads further, to about 27–73%. Both stay clear of the top 15% and bottom 20% that Instagram and Shorts cover.
 
 ## Backup: `finish.sh`
 
@@ -56,7 +63,9 @@ Converts any raw recording into the same final MP4 settings with ffmpeg (`brew i
 | `index.html`, `styles.css` | The interface |
 | `js/config.js` | All tunable constants |
 | `js/main.js` | App flow: record, export, share, settings |
-| `js/field.js` | The particle physics (seeded, deterministic) |
+| `js/field.js` | Scatter style physics (seeded, deterministic) |
+| `js/sand.js` | Sand plate style: vibration patterns, hopping sand, 3D camera, shadows |
+| `js/engines.js` | Picks the engine for the chosen style |
 | `js/renderer.js` | WebGL drawing, shared by preview and export |
 | `js/analyzer.js` | Pitch, pace, loudness and syllable detection |
 | `js/audio-input.js`, `js/capture-worklet.js` | Mic capture |
